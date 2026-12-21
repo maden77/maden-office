@@ -1,0 +1,103 @@
+name: CI
+
+on:
+  workflow_dispatch:
+    inputs:
+      fetch_sources:
+        description: "Fetch submodule sources (shallow checkout)"
+        type: boolean
+        default: true
+      build_native:
+        description: "Build native Desktop Editors package (requires a self-hosted runner: 8 GB RAM, 100 GB disk)"
+        type: boolean
+        default: false
+  push:
+    branches:
+      - main
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  quality:
+    name: Markdown & spell check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: markdownlint (CHANGELOG)
+        uses: DavidAnson/markdownlint-cli2-action@v16
+        with:
+          globs: CHANGELOG.md
+
+      - name: Install aspell
+        run: sudo apt-get update && sudo apt-get install -y aspell aspell-en
+
+      - name: Spell check CHANGELOG
+        run: |
+          OUT=$(cat CHANGELOG.md | aspell --lang=en --encoding=utf-8 --personal=./.aspell.en.pws list)
+          echo "$OUT"
+          test -z "$OUT"
+
+  sources:
+    name: Fetch & verify submodule sources
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.fetch_sources }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout (shallow)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Init public submodules (shallow)
+        run: git submodule update --init --depth 1 desktop-apps desktop-sdk core sdkjs dictionaries
+
+      - name: Init web-apps (renamed upstream from web-apps-pro; best-effort)
+        continue-on-error: true
+        run: git submodule update --init --depth 1 web-apps
+
+      - name: Show submodule commits
+        run: git submodule status --recursive
+
+      - name: Toolchain versions available on the runner
+        run: |
+          node --version
+          npm --version
+          cmake --version | head -1
+          g++ --version | head -1
+          docker --version
+
+      - name: Verify key source trees are populated
+        run: |
+          for p in desktop-apps desktop-sdk core sdkjs dictionaries; do
+            test -n "$(ls -A "$p")" && echo "OK   $p" || { echo "MISSING $p"; exit 1; }
+          done
+
+  package:
+    name: Native package (self-hosted runner only)
+    needs: [quality, sources]
+    if: ${{ inputs.build_native == true }}
+    runs-on: [self-hosted, Linux]
+    timeout-minutes: 360
+    steps:
+      - name: Checkout with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Run official build_tools for Desktop Editors
+        run: bash scripts/build-native.sh
+
+      - name: Upload build output
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktopeditors-package
+          path: .native-build/build_tools/out/**
+          if-no-files-found: error
